@@ -1,5 +1,6 @@
 import os
 import re
+import shutil
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -7,6 +8,8 @@ from typing import List, Optional
 from urllib.parse import urlencode
 
 import requests
+
+from .utils import warn
 
 
 # New-style IDs: YYMM.NNNNN (4 or 5 digit suffix), optional vN
@@ -61,6 +64,53 @@ def parse_identifier(raw: str) -> str:
 
 def strip_version(arxiv_id: str) -> str:
     return re.sub(r"v\d+$", "", arxiv_id)
+
+
+# For pulling an id out of a browser-downloaded filename like "2604.14148v1.pdf".
+_RE_ID_IN_TEXT_NEW = re.compile(rf"(?<![\w.])({_NEW_ID})")
+_RE_ID_IN_TEXT_OLD = re.compile(rf"({_OLD_ID})")
+
+
+def extract_id_from_text(text: str) -> Optional[str]:
+    """Best-effort: find an arxiv id embedded in arbitrary text (e.g. a filename)."""
+    if not text:
+        return None
+    m = _RE_ID_IN_TEXT_NEW.search(text) or _RE_ID_IN_TEXT_OLD.search(text)
+    return m.group(1) if m else None
+
+
+def local_meta(arxiv_id: str, title: str = "") -> PaperMeta:
+    """Construct minimal metadata for a local PDF when online lookup isn't available."""
+    short = arxiv_id
+    return PaperMeta(
+        arxiv_id=short,
+        abs_url=f"https://arxiv.org/abs/{short}",
+        pdf_url=f"https://arxiv.org/pdf/{short}",
+        title=title or short,
+        abstract="",
+        published="",
+    )
+
+
+def import_local_pdf(src_path: str, dest_path: str) -> None:
+    """Copy a local PDF into the library. Validates the header; raises RuntimeError."""
+    src = os.path.expanduser(src_path)
+    if not os.path.isfile(src):
+        raise RuntimeError(f"本地文件不存在: {src}")
+    try:
+        with open(src, "rb") as f:
+            head = f.read(5)
+    except OSError as exc:
+        raise RuntimeError(f"无法读取本地文件: {exc}") from exc
+    if not head.startswith(b"%PDF"):
+        raise RuntimeError("该文件不是有效的 PDF（首字节异常）")
+    tmp = dest_path + ".part"
+    try:
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dest_path)
+    except OSError as exc:
+        _safe_remove(tmp)
+        raise RuntimeError(f"复制本地 PDF 失败: {exc}") from exc
 
 
 def _entry_to_meta(entry: ET.Element) -> PaperMeta:
@@ -133,41 +183,107 @@ def search_arxiv(query: str, n: int = 5) -> List[PaperMeta]:
     return [_entry_to_meta(e) for e in root.findall("atom:entry", _NS)]
 
 
-def download_pdf(pdf_url: str, dest_path: str, timeout: int = 30,
-                 retries: int = 2) -> None:
-    """Stream-download a PDF. Retries transient SSL/network errors; cleans up partial files."""
+def download_pdf(pdf_url: str, dest_path: str, connect_timeout: int = 15,
+                 read_timeout: int = 60, retries: int = 5) -> None:
+    """Stream-download a PDF, resuming across attempts.
+
+    On flaky links (proxies, packet loss) a connection often drops mid-transfer.
+    We keep the ``.part`` file between retries and resume with an HTTP Range
+    request so each attempt continues where the last left off instead of
+    restarting from zero. ``read_timeout`` is per-chunk (time between bytes),
+    not a cap on total download time.
+    """
     tmp_path = dest_path + ".part"
     last_exc: Optional[Exception] = None
-    for attempt in range(1, retries + 1):
+    expected_total: Optional[int] = None
+    printed_size = False
+
+    def _part_size() -> int:
         try:
-            with requests.get(pdf_url, stream=True, timeout=timeout, headers=_UA) as resp:
-                resp.raise_for_status()
-                total = resp.headers.get("Content-Length")
-                if total:
-                    try:
-                        mb = int(total) / 1024 / 1024
-                        print(f"  下载中… {mb:.1f} MB")
-                    except (TypeError, ValueError):
-                        pass
-                with open(tmp_path, "wb") as f:
-                    for chunk in resp.iter_content(chunk_size=64 * 1024):
-                        if chunk:
-                            f.write(chunk)
+            return os.path.getsize(tmp_path)
+        except OSError:
+            return 0
+
+    for attempt in range(1, retries + 1):
+        have = _part_size()
+        headers = dict(_UA)
+        if have > 0:
+            headers["Range"] = f"bytes={have}-"
+        try:
+            with requests.get(pdf_url, stream=True,
+                              timeout=(connect_timeout, read_timeout),
+                              headers=headers) as resp:
+                if resp.status_code == 416:
+                    # Requested range past the end — either already complete or a
+                    # stale .part. If it matches the expected size, accept it;
+                    # otherwise discard and restart from scratch next attempt.
+                    if expected_total is not None and have == expected_total:
+                        pass  # fall through to validation below
+                    else:
+                        _safe_remove(tmp_path)
+                        raise RuntimeError("续传范围失效，已重置，将重新下载")
+                elif resp.status_code == 206:
+                    mode = "ab"  # server honoured Range — append
+                elif resp.status_code == 200:
+                    mode = "wb"  # server ignored Range — start over
+                    have = 0
+                else:
+                    resp.raise_for_status()
+                    mode = "wb"
+                    have = 0
+
+                if resp.status_code in (200, 206):
+                    # Derive the full size for progress + completeness check.
+                    if expected_total is None:
+                        cr = resp.headers.get("Content-Range")
+                        if cr and "/" in cr:
+                            try:
+                                expected_total = int(cr.rsplit("/", 1)[-1])
+                            except ValueError:
+                                pass
+                        elif resp.status_code == 200:
+                            cl = resp.headers.get("Content-Length")
+                            if cl:
+                                try:
+                                    expected_total = int(cl)
+                                except ValueError:
+                                    pass
+                    if expected_total and not printed_size:
+                        print(f"  下载中… {expected_total / 1024 / 1024:.1f} MB")
+                        printed_size = True
+                    with open(tmp_path, mode) as f:
+                        for chunk in resp.iter_content(chunk_size=64 * 1024):
+                            if chunk:
+                                f.write(chunk)
+
+            # Completeness check: if we know the size, require a full file.
+            if expected_total is not None and _part_size() < expected_total:
+                raise RuntimeError(
+                    f"下载不完整 ({_part_size()}/{expected_total} bytes)"
+                )
             with open(tmp_path, "rb") as f:
                 head = f.read(5)
             if not head.startswith(b"%PDF"):
+                _safe_remove(tmp_path)  # corrupt — don't resume onto garbage
                 raise RuntimeError("下载到的文件不是 PDF（首字节异常）")
             os.replace(tmp_path, dest_path)
             return
         except Exception as exc:
             last_exc = exc
-            try:
-                if os.path.exists(tmp_path):
-                    os.remove(tmp_path)
-            except OSError:
-                pass
             if attempt < retries:
-                time.sleep(1)
+                got = _part_size()
+                where = f"，已缓存 {got / 1024 / 1024:.1f} MB" if got else ""
+                warn(f"  第 {attempt}/{retries} 次下载中断，重试中{where}…")
+                time.sleep(min(2 ** attempt, 10))
                 continue
             break
+    _safe_remove(tmp_path)
     raise RuntimeError(f"下载 PDF 失败（已重试 {retries} 次）: {last_exc}")
+
+
+def _safe_remove(path: str) -> None:
+    try:
+        if os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        pass
