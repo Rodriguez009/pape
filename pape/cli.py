@@ -27,6 +27,7 @@ from .utils import (
 USAGE_EPILOG = """examples:
   pape add https://arxiv.org/abs/1706.03762
   pape add 1706.03762
+  pape add ~/Downloads/2604.14148v1.pdf   # 导入本地已下载的 PDF
   pape search "qwen3 tts" -n 5
   pape list 5
   pape find "transformer attention"
@@ -47,8 +48,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"pape {__version__}")
     sub = p.add_subparsers(dest="cmd", metavar="<command>")
 
-    sp_add = sub.add_parser("add", help="下载一篇 arxiv 论文并入库（abs/pdf 链接或裸 id）")
-    sp_add.add_argument("target", metavar="URL_OR_ID")
+    sp_add = sub.add_parser("add", help="下载/导入一篇 arxiv 论文并入库（abs/pdf 链接、裸 id，或本地 PDF 路径）")
+    sp_add.add_argument("target", metavar="URL_OR_ID_OR_PATH")
 
     sp_del = sub.add_parser("delete", help="按 id 或 title 删除本地 PDF 与对应记录")
     sp_del.add_argument("target", metavar="TITLE_OR_ID")
@@ -70,8 +71,18 @@ def _build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _ingest(meta) -> int:
-    """Given fetched arxiv metadata, handle dedup/overwrite/download/write."""
+def _ingest(meta, source_pdf: Optional[str] = None) -> int:
+    """Given fetched arxiv metadata, handle dedup/overwrite/store/write.
+
+    If ``source_pdf`` is given, the PDF is copied from that local path instead of
+    being downloaded from arxiv.
+    """
+    def _place(dest: str) -> None:
+        if source_pdf:
+            arxiv_client.import_local_pdf(source_pdf, dest)
+        else:
+            arxiv_client.download_pdf(meta.pdf_url, dest)
+
     with storage.write_session() as state:
         rows: List[Row] = state["rows"]
         existing_idx = storage.find_by_id_exact(rows, meta.arxiv_id)
@@ -96,7 +107,7 @@ def _ingest(meta) -> int:
             safe_stem = sanitize_filename(meta.title) or sanitize_filename(meta.arxiv_id)
             dest = old_path if (backup and old_path) else storage.pick_pdf_path(safe_stem, meta.arxiv_id)
             try:
-                arxiv_client.download_pdf(meta.pdf_url, dest)
+                _place(dest)
             except RuntimeError as exc:
                 if backup and os.path.exists(backup):
                     try:
@@ -116,7 +127,7 @@ def _ingest(meta) -> int:
             safe_stem = sanitize_filename(meta.title) or sanitize_filename(meta.arxiv_id)
             dest = storage.pick_pdf_path(safe_stem, meta.arxiv_id)
             try:
-                arxiv_client.download_pdf(meta.pdf_url, dest)
+                _place(dest)
             except RuntimeError as exc:
                 err(str(exc))
                 state["save"] = False
@@ -138,6 +149,10 @@ def _ingest(meta) -> int:
 
 
 def cmd_add(target: str) -> int:
+    local_path = os.path.expanduser(target)
+    if os.path.isfile(local_path):
+        return _add_local(local_path)
+
     try:
         arxiv_id_in = arxiv_client.parse_identifier(target)
     except ValueError as exc:
@@ -150,6 +165,41 @@ def cmd_add(target: str) -> int:
         err(str(exc))
         return 1
     return _ingest(meta)
+
+
+def _add_local(path: str) -> int:
+    """Import a locally-downloaded PDF (e.g. from the browser) into the library."""
+    try:
+        with open(path, "rb") as f:
+            if not f.read(5).startswith(b"%PDF"):
+                err(f"该文件不是有效的 PDF: {path}")
+                return 1
+    except OSError as exc:
+        err(f"无法读取文件: {exc}")
+        return 1
+
+    stem = os.path.splitext(os.path.basename(path))[0]
+    arxiv_id = arxiv_client.extract_id_from_text(stem)
+    if not arxiv_id:
+        err(
+            "无法从文件名中识别 arxiv 编号: "
+            f"{os.path.basename(path)}\n"
+            "请把文件名改为包含编号（如 2604.14148v1.pdf）后重试。"
+        )
+        return 1
+
+    info(f"本地导入: {path}")
+    info(f"识别到 arxiv id: {arxiv_id}，查询元数据…")
+    try:
+        meta = arxiv_client.fetch_metadata(arxiv_id)
+    except RuntimeError as exc:
+        warn(f"在线元数据获取失败: {exc}")
+        info("最简记录只含文件名推断的 id 与标题，缺少摘要/日期，检索效果会变差。")
+        if not prompt_yes_no("是否仍以最简记录入库？", default_no=True):
+            info("已放弃。")
+            return 0
+        meta = arxiv_client.local_meta(arxiv_id, title=stem)
+    return _ingest(meta, source_pdf=path)
 
 
 def _parse_picks(ans: str, total: int) -> Optional[List[int]]:
